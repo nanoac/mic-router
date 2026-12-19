@@ -1,6 +1,6 @@
 import Foundation
 
-let kVersion = "1.3.0"
+let kVersion = "2.0.0"
 
 setvbuf(stdout, nil, _IOLBF, 0)
 setvbuf(stderr, nil, _IOLBF, 0)
@@ -26,11 +26,17 @@ func printUsage() {
       mic-router [OPTIONS]
 
     OPTIONS:
+      --mode <bridge|switch>   Routing mode (default: bridge)
+                                 bridge: keep system default mic untouched; bridge physical mic
+                                         to MiRemoteV 2ch while holding keyboard Fn (zero pop/delay)
+                                 switch: temporarily switch system default input on remote press
       --list-devices           List all CoreAudio input devices and exit
       --set-input <NAME|UID>   Set the system default input device and exit
+      --test-bridge            Run a 1-second CoreAudio bridge smoke test and exit
       --remote-uid <UID|NAME>  Target virtual mic (default: auto-detect from SayAll)
-      --delay <SECONDS>        Delay before restoring previous mic after release (default: 0.5)
-      --max-hold <SECONDS>     Safety timeout to force-restore mic (default: 120, 0 to disable)
+      --delay <SECONDS>        Tail delay after key release (default: 0.4)
+      --fn-debounce <SECONDS>  Debounce for keyboard Fn hold in bridge mode (default: 0.12)
+      --max-hold <SECONDS>     Safety timeout to force-stop active session (default: 120, 0 disables)
       --vendor-id <HEX|DEC>    Remote HID Vendor ID (default: 0x2717)
       --product-id <HEX|DEC>   Remote HID Product ID (default: 0x32B8)
       --usage-page <HEX|DEC>   Voice key HID Usage Page (default: 0x07)
@@ -42,26 +48,40 @@ func printUsage() {
     """)
 }
 
+var routingMode: RoutingMode = .audioBridge
 var remoteOverride: String?
-var restoreDelay: TimeInterval = 0.5
+var restoreDelay: TimeInterval = 0.4
+var fnDebounce: TimeInterval = 0.12
 var maxHold: TimeInterval = 120.0
 var hidConfig = RemoteHIDConfig.xiaomiRC003
 var startupRecover = true
 var quiet = false
 var listDevices = false
+var testBridge = false
 var setInputQuery: String?
 
 var it = CommandLine.arguments.dropFirst().makeIterator()
 while let arg = it.next() {
     switch arg {
+    case "--mode":
+        if let v = it.next(), let m = RoutingMode(rawValue: v.lowercased()) {
+            routingMode = m
+        } else {
+            FileHandle.standardError.write("Invalid --mode (use 'bridge' or 'switch')\n".data(using: .utf8)!)
+            exit(2)
+        }
     case "--list-devices":
         listDevices = true
+    case "--test-bridge":
+        testBridge = true
     case "--set-input":
         setInputQuery = it.next()
     case "--remote-uid":
         remoteOverride = it.next()
     case "--delay":
         if let v = it.next(), let d = Double(v), d >= 0 { restoreDelay = d }
+    case "--fn-debounce":
+        if let v = it.next(), let d = Double(v), d >= 0 { fnDebounce = d }
     case "--max-hold":
         if let v = it.next(), let d = Double(v), d >= 0 { maxHold = d }
     case "--vendor-id":
@@ -86,6 +106,11 @@ while let arg = it.next() {
         FileHandle.standardError.write("Unknown option: \(arg)\n".data(using: .utf8)!)
         exit(2)
     }
+}
+
+func log(_ msg: String) {
+    if quiet && !msg.contains("ERROR") { return }
+    print("[\(dateFmt.string(from: Date()))] \(msg)")
 }
 
 if listDevices {
@@ -115,9 +140,23 @@ if let query = setInputQuery {
     }
 }
 
-func log(_ msg: String) {
-    if quiet && !msg.contains("ERROR") { return }
-    print("[\(dateFmt.string(from: Date()))] \(msg)")
+if testBridge {
+    guard let target = AudioDeviceManager.resolveRemoteMic(overrideQuery: remoteOverride) else {
+        FileHandle.standardError.write("ERROR: target virtual mic not found\n".data(using: .utf8)!)
+        exit(1)
+    }
+    guard let source = AudioDeviceManager.resolvePhysicalSource(excludingUID: target.uid) else {
+        FileHandle.standardError.write("ERROR: no physical mic found\n".data(using: .utf8)!)
+        exit(1)
+    }
+    let bridge = AudioBridge()
+    bridge.onLog = { log($0) }
+    guard bridge.start(source: source, target: target) else {
+        exit(1)
+    }
+    Thread.sleep(forTimeInterval: 1.0)
+    bridge.stop(fadeOut: true)
+    exit(0)
 }
 
 if !RemoteHIDMonitor.hasInputMonitoringPermission {
@@ -125,13 +164,13 @@ if !RemoteHIDMonitor.hasInputMonitoringPermission {
     _ = RemoteHIDMonitor.requestInputMonitoringPermission()
 }
 
-let engine = MicRouterEngine(hidConfig: hidConfig)
+let engine = MicRouterEngine(hidConfig: hidConfig, mode: routingMode)
 engine.remoteMicOverride = remoteOverride
 engine.restoreDelay = restoreDelay
+engine.fnDebounceDelay = fnDebounce
 engine.maxHoldDuration = maxHold
 engine.onLog = { log($0) }
 
-// Restore mic cleanly on SIGINT / SIGTERM
 signal(SIGINT, SIG_IGN)
 signal(SIGTERM, SIG_IGN)
 let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
@@ -156,6 +195,6 @@ guard engine.start(recoverStuckVirtualMic: startupRecover) else {
 
 let curName = AudioDeviceManager.defaultInputDevice()?.name ?? "none"
 let targetName = AudioDeviceManager.resolveRemoteMic(overrideQuery: remoteOverride)?.name ?? "auto (not found yet)"
-log("mic-router \(kVersion) started | default: '\(curName)' | remote mic: '\(targetName)' | delay: \(restoreDelay)s")
+log("mic-router \(kVersion) started | mode: \(routingMode.rawValue) | default: '\(curName)' | virtual mic: '\(targetName)' | tail: \(restoreDelay)s")
 
 CFRunLoopRun()

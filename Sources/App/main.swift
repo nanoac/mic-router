@@ -49,16 +49,29 @@ final class AppSettings {
 
     private enum Key {
         static let enabled = "isEnabled"
+        static let routingMode = "routingMode"
         static let remoteMicOverride = "remoteMicOverride"
         static let restoreDelay = "restoreDelay"
         static let hideMenuBarIcon = "hideMenuBarIcon"
         static let didShowHideAlert = "didShowHideAlert"
         static let appLanguage = "appLanguage"
+        static let lastLaunchedVersion = "lastLaunchedVersion"
     }
 
     var isEnabled: Bool {
         get { defaults.object(forKey: Key.enabled) as? Bool ?? true }
         set { defaults.set(newValue, forKey: Key.enabled) }
+    }
+
+    var routingMode: RoutingMode {
+        get {
+            guard let raw = defaults.string(forKey: Key.routingMode),
+                  let mode = RoutingMode(rawValue: raw) else {
+                return .audioBridge
+            }
+            return mode
+        }
+        set { defaults.set(newValue.rawValue, forKey: Key.routingMode) }
     }
 
     var remoteMicOverride: String? {
@@ -75,7 +88,7 @@ final class AppSettings {
     var restoreDelay: TimeInterval {
         get {
             let v = defaults.double(forKey: Key.restoreDelay)
-            return v > 0 ? v : 0.5
+            return v > 0 ? v : 0.4
         }
         set { defaults.set(newValue, forKey: Key.restoreDelay) }
     }
@@ -100,6 +113,11 @@ final class AppSettings {
         }
         set { defaults.set(newValue.rawValue, forKey: Key.appLanguage) }
     }
+
+    var lastLaunchedVersion: String? {
+        get { defaults.string(forKey: Key.lastLaunchedVersion) }
+        set { defaults.set(newValue, forKey: Key.lastLaunchedVersion) }
+    }
 }
 
 // MARK: - AppDelegate
@@ -112,9 +130,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private let menu = NSMenu()
     private var permissionPollTimer: Timer?
     private var permissionWindow: PermissionWindowController?
+    private var launchedAfterUpgrade = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         L10n.current = settings.appLanguage
+
+        let currentVer = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        if let prevVer = settings.lastLaunchedVersion, !prevVer.isEmpty, prevVer != currentVer {
+            launchedAfterUpgrade = true
+        }
+        if !currentVer.isEmpty {
+            settings.lastLaunchedVersion = currentVer
+        }
 
         let args = CommandLine.arguments
         if args.contains("--hide-menu-bar") {
@@ -128,7 +155,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         setupSleepObserver()
 
         FileLogger.shared.log(
-            "MicRouter.app started (lang=\(settings.appLanguage.rawValue), hideMenuBarIcon=\(settings.hideMenuBarIcon))"
+            "MicRouter.app started (mode=\(settings.routingMode.rawValue), lang=\(settings.appLanguage.rawValue), hideMenuBarIcon=\(settings.hideMenuBarIcon))"
         )
     }
 
@@ -160,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func setupEngine() {
+        engine.mode = settings.routingMode
         engine.isEnabled = settings.isEnabled
         engine.remoteMicOverride = settings.remoteMicOverride
         engine.restoreDelay = settings.restoreDelay
@@ -180,8 +208,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let started = engine.start(recoverStuckVirtualMic: true)
         if !started {
             startPermissionPolling()
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-                self?.showPermissionGuide()
+            // Pop the floating onboarding/upgrade window right to the front.
+            // Defer Microphone permission until after Input Monitoring is granted so two prompts never collide.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
+                guard let self else { return }
+                self.showPermissionGuide(isUpgrade: self.launchedAfterUpgrade)
+            }
+        } else if settings.routingMode == .audioBridge &&
+                  AudioDeviceManager.microphoneAuthorizationStatus == .notDetermined {
+            AudioDeviceManager.requestMicrophonePermission { [weak self] granted in
+                FileLogger.shared.log("Microphone permission prompt result: \(granted)")
+                if let self {
+                    self.updateStatusIcon(self.engine.currentState())
+                }
             }
         }
     }
@@ -192,7 +231,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            self?.engine.restoreDefaultInput(reason: "System sleep")
+            self?.engine.stopActiveSessions(reason: "System sleep")
         }
     }
 
@@ -214,7 +253,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    private func showPermissionGuide() {
+    private func showPermissionGuide(isUpgrade: Bool = false) {
         if permissionWindow == nil {
             let vc = PermissionWindowController()
             vc.onOpenSettings = { [weak self] in
@@ -225,7 +264,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             permissionWindow = vc
         }
-        permissionWindow?.show()
+        permissionWindow?.show(isUpgrade: isUpgrade)
     }
 
     private func relaunchApp() {
@@ -244,12 +283,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let mode: StatusIconRenderer.Mode
         let tooltip: String
-        if !state.hasPermission {
+        if !state.hasInputMonitoringPermission {
             mode = .needsPermission
             tooltip = L10n.t(.tooltipNeedPermission)
+        } else if state.mode == .audioBridge && !state.hasMicrophonePermission {
+            mode = .needsPermission
+            tooltip = L10n.t(.tooltipNeedMicPermission)
         } else if !state.isEnabled {
             mode = .paused
             tooltip = L10n.t(.tooltipPaused)
+        } else if state.isKeyboardBridgeActive {
+            mode = .keyboardBridgeActive
+            tooltip = L10n.t(.tooltipKeyboardBridgeActive)
         } else if state.isVoiceActive {
             mode = .voiceActive
             tooltip = L10n.t(.tooltipVoiceActive)
@@ -269,11 +314,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func menuNeedsUpdate(_ menu: NSMenu) {
         menu.removeAllItems()
         let state = engine.currentState()
-        let currentDefault = AudioDeviceManager.defaultInputDevice()?.name ?? L10n.t(.none)
         let resolvedRemote = AudioDeviceManager.resolveRemoteMic(overrideQuery: settings.remoteMicOverride)
+        let physicalSource = AudioDeviceManager.resolvePhysicalSource(excludingUID: resolvedRemote?.uid ?? "")
+        let currentDefault = physicalSource?.name ?? AudioDeviceManager.defaultInputDevice()?.name ?? L10n.t(.none)
 
-        // 1. Permission warning if needed
-        if !state.hasPermission {
+        // 1. Permission warnings if needed
+        var addedWarning = false
+        if !state.hasInputMonitoringPermission {
             let warnItem = NSMenuItem(
                 title: L10n.t(.warnNeedPermission),
                 action: #selector(openPermissionGuideClicked),
@@ -281,6 +328,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             )
             warnItem.target = self
             menu.addItem(warnItem)
+            addedWarning = true
+        }
+        if state.mode == .audioBridge && !state.hasMicrophonePermission {
+            let micWarnItem = NSMenuItem(
+                title: L10n.t(.warnNeedMicPermission),
+                action: #selector(requestOrOpenMicrophoneSettings),
+                keyEquivalent: ""
+            )
+            micWarnItem.target = self
+            menu.addItem(micWarnItem)
+            addedWarning = true
+        }
+        if addedWarning {
             menu.addItem(.separator())
         }
 
@@ -304,6 +364,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         defaultItem.isEnabled = false
         menu.addItem(defaultItem)
 
+        if state.mode == .audioBridge {
+            let hintItem = NSMenuItem(
+                title: L10n.fmt(.bridgeHintFmt, resolvedRemote?.name ?? "MiRemoteV 2ch"),
+                action: nil,
+                keyEquivalent: ""
+            )
+            hintItem.isEnabled = false
+            menu.addItem(hintItem)
+        }
+
         menu.addItem(.separator())
 
         // 3. Enable / Disable toggle
@@ -315,6 +385,39 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         toggleItem.target = self
         toggleItem.state = settings.isEnabled ? .on : .off
         menu.addItem(toggleItem)
+
+        // 3b. Routing Mode submenu
+        let modeMenu = NSMenu()
+        let bridgeItem = NSMenuItem(
+            title: L10n.t(.modeBridgeLabel),
+            action: #selector(selectRoutingMode(_:)),
+            keyEquivalent: ""
+        )
+        bridgeItem.target = self
+        bridgeItem.representedObject = RoutingMode.audioBridge.rawValue
+        bridgeItem.state = (settings.routingMode == .audioBridge) ? .on : .off
+        modeMenu.addItem(bridgeItem)
+
+        let switchItem = NSMenuItem(
+            title: L10n.t(.modeSwitchLabel),
+            action: #selector(selectRoutingMode(_:)),
+            keyEquivalent: ""
+        )
+        switchItem.target = self
+        switchItem.representedObject = RoutingMode.defaultInputSwitch.rawValue
+        switchItem.state = (settings.routingMode == .defaultInputSwitch) ? .on : .off
+        modeMenu.addItem(switchItem)
+
+        let modeShort = (settings.routingMode == .audioBridge)
+            ? L10n.t(.modeBridgeShort)
+            : L10n.t(.modeSwitchShort)
+        let modeParent = NSMenuItem(
+            title: L10n.fmt(.modeMenuFmt, modeShort),
+            action: nil,
+            keyEquivalent: ""
+        )
+        modeParent.submenu = modeMenu
+        menu.addItem(modeParent)
 
         // 4. Target Virtual Mic submenu
         let targetMenu = NSMenu()
@@ -353,9 +456,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // 5. Restore Delay submenu
         let delayMenu = NSMenu()
-        let delays: [TimeInterval] = [0.2, 0.3, 0.5, 0.8, 1.0]
+        let delays: [TimeInterval] = [0.2, 0.3, 0.4, 0.5, 0.8, 1.0]
         for d in delays {
-            let suffix = (d == 0.5) ? L10n.t(.recommendedSuffix) : ""
+            let suffix = (d == 0.4) ? L10n.t(.recommendedSuffix) : ""
             let item = NSMenuItem(
                 title: String(format: "%.1fs%@", d, suffix),
                 action: #selector(selectRestoreDelay(_:)),
@@ -447,7 +550,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc private func toggleEnabled() {
         settings.isEnabled.toggle()
         engine.isEnabled = settings.isEnabled
-        FileLogger.shared.log("Auto switching \(settings.isEnabled ? "enabled" : "paused")")
+        FileLogger.shared.log("Auto routing \(settings.isEnabled ? "enabled" : "paused")")
+    }
+
+    @objc private func selectRoutingMode(_ sender: NSMenuItem) {
+        guard let raw = sender.representedObject as? String,
+              let mode = RoutingMode(rawValue: raw) else { return }
+        settings.routingMode = mode
+        engine.mode = mode
+        FileLogger.shared.log("Routing mode -> \(mode.rawValue)")
+
+        if mode == .audioBridge && AudioDeviceManager.microphoneAuthorizationStatus == .notDetermined {
+            AudioDeviceManager.requestMicrophonePermission { [weak self] granted in
+                FileLogger.shared.log("Microphone permission prompt result: \(granted)")
+                if let self {
+                    self.updateStatusIcon(self.engine.currentState())
+                }
+            }
+        }
+    }
+
+    @objc private func requestOrOpenMicrophoneSettings() {
+        switch AudioDeviceManager.microphoneAuthorizationStatus {
+        case .notDetermined:
+            AudioDeviceManager.requestMicrophonePermission { [weak self] granted in
+                FileLogger.shared.log("Microphone permission prompt result: \(granted)")
+                if let self {
+                    self.updateStatusIcon(self.engine.currentState())
+                }
+            }
+        case .denied, .restricted:
+            if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone") {
+                NSWorkspace.shared.open(url)
+            }
+        case .authorized:
+            updateStatusIcon(engine.currentState())
+        @unknown default:
+            break
+        }
     }
 
     @objc private func selectRemoteMic(_ sender: NSMenuItem) {
@@ -512,7 +652,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func openPermissionGuideClicked() {
-        showPermissionGuide()
+        showPermissionGuide(isUpgrade: launchedAfterUpgrade)
     }
 
     @objc private func openInputMonitoringSettings() {

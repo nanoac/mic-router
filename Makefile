@@ -2,6 +2,8 @@
 
 ARCH := $(shell uname -m)
 CORE_SRCS := Sources/Core/AudioDeviceManager.swift \
+             Sources/Core/AudioBridge.swift \
+             Sources/Core/KeyboardFnMonitor.swift \
              Sources/Core/RemoteHIDMonitor.swift \
              Sources/Core/MicRouterEngine.swift
 

@@ -6,7 +6,7 @@ BUILD_DIR="$ROOT_DIR/build"
 APP_NAME="MicRouter"
 APP_BUNDLE="$BUILD_DIR/${APP_NAME}.app"
 BUNDLE_ID="com.microuter.app"
-VERSION="${VERSION:-1.3.0}"
+VERSION="${VERSION:-2.0.0}"
 VERSION="${VERSION#v}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 
@@ -28,6 +28,8 @@ echo "==> Compiling ${APP_NAME}.app (${VERSION})..."
 swiftc -O \
     -target "$(uname -m)-apple-macos13.0" \
     "$ROOT_DIR/Sources/Core/AudioDeviceManager.swift" \
+    "$ROOT_DIR/Sources/Core/AudioBridge.swift" \
+    "$ROOT_DIR/Sources/Core/KeyboardFnMonitor.swift" \
     "$ROOT_DIR/Sources/Core/RemoteHIDMonitor.swift" \
     "$ROOT_DIR/Sources/Core/MicRouterEngine.swift" \
     "$ROOT_DIR/Sources/App/Localization.swift" \
@@ -67,6 +69,8 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<EOF
     <true/>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>MicRouter uses microphone access solely to bridge your physical microphone into the virtual microphone (e.g. MiRemoteV 2ch) while holding the keyboard Fn key. Audio is never recorded, stored, or sent over the network.</string>
     <key>NSHumanReadableCopyright</key>
     <string>MIT License</string>
 </dict>

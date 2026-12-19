@@ -5,15 +5,17 @@
 
 ## 解决什么问题？
 
-使用 SayAll + 微信输入法 / 豆包输入法 / 系统听写等“按住 Fn 语音输入”的工具时，通常会遇到两难：
+使用 SayAll + 微信输入法 / 豆包输入法 / Typeless 等“按住 `Fn` 语音输入”的工具时，通常会遇到两难：
 
 - 如果输入法麦克风设为**固定虚拟麦（如 `MiRemoteV 2ch`）**：遥控器能用，但按键盘 `Fn` 说话时外接/内置麦克风没反应。
-- 如果输入法麦克风设为**自动检测（跟随系统默认输入）**：键盘 `Fn` 能用，但按遥控器语音键时输入法只听系统默认麦，听不到遥控器声音。
+- 如果改用切换系统默认输入设备的方式：切换默认输入会触发 macOS CoreAudio 重建 `CADefaultDeviceAggregate`，导致 SayAll 的 `AVAudioEngine` 短暂回退到系统扬声器（出现爆音、扬声器短暂串音、开头约 1.4 秒吞字）。
 
-**MicRouter 的做法**：在 macOS 硬件 HID 层直接监听遥控器语音键（与键盘 `Fn` 完全隔离）：
-- **按住遥控器语音键**：瞬间将系统默认输入切到遥控器虚拟麦（自动读取 SayAll 配置，如 `MiRemoteV 2ch` / `BlackHole 2ch`），同时记住切换前的默认麦克风。
-- **松开遥控器语音键**：延迟 `0.5s`（可调，确保尾音不截断）后自动切回原来的麦克风（无论你是 USB 麦克风、Mac 内置麦还是 AirPods）。
-- **按住键盘 `Fn`**：完全不干预，直接使用你当前的系统默认麦克风。
+**MicRouter v2.0 的做法（无切换音频桥接模式 · 默认推荐）**：
+将 `MiRemoteV 2ch` 变成**统一语音输入总线**，**永远不修改 macOS 系统默认输入设备**：
+- **你的设置**：macOS 系统默认输入保持在物理麦（USB 麦 / 内置麦 / AirPods）；微信输入法等语音输入工具的麦克风固定选 `MiRemoteV 2ch`。
+- **按住遥控器语音键**：MicRouter 完全不干预 CoreAudio，SayAll 直出 `MiRemoteV 2ch` → **0 延迟、0 爆音、0 扬声器串音**。
+- **按住电脑键盘 `Fn` 键**：MicRouter 通过底层双独立 CoreAudio `AudioUnit`（自动重采样 + 6ms 淡入淡出防爆音，内置 75ms 快捷键防误触），实时把你当前的系统默认物理麦桥接转发进 `MiRemoteV 2ch`；松手即停，平时零占用。
+- **兼容模式**：菜单栏仍保留传统的「系统默认输入切换」模式，供不支持指定麦克风的输入工具使用。
 
 ## 特性
 
@@ -66,13 +68,16 @@ open /Applications/MicRouter.app
 - **隐藏菜单栏图标**：点击菜单栏图标 →「隐藏菜单栏图标…」。隐藏后程序继续在后台静默运行。
 - **重新显示图标**：在 Spotlight / Raycast 或 `/Applications` 中再次打开 `MicRouter` 即可恢复图标并弹出菜单。
 
-### 为什么需要「输入监控（Input Monitoring）」权限？
+### 为什么需要「输入监控」与「麦克风」权限？
 
-这是 macOS 系统的隐私机制要求，很多用户看到“输入监控”会担心键盘隐私，这里透明说明边界：
+这里是 MicRouter 所需的全部权限与严格隐私边界：
 
-1. **为什么必须申请**：小米蓝牙语音遥控器 2 Pro 在 macOS 中被系统识别为 **蓝牙 HID 键盘类外设**（语音键发送 HID `F5` / `usage 0x3E`）。macOS 强制要求后台进程持有「输入监控」权限才能通过 `IOHIDManager` 读取该按键事件，从而在微信输入法开麦前（毫秒级）切好系统默认麦克风。
-2. **绝不监听你的电脑键盘**：在 [`Sources/Core/RemoteHIDMonitor.swift`](Sources/Core/RemoteHIDMonitor.swift) 中，设备匹配严格限定为 `VendorID = 0x2717`、`ProductID = 0x32B8`（仅小米遥控器），只处理语音键的按下/松开状态，完全不打开也不读取电脑键盘。
-3. **100% 开源可审计**：纯原生 Swift 编写，零第三方依赖、不录音、不联网、不收集任何数据。
+1. **输入监控（Input Monitoring）**：
+   - 小米蓝牙语音遥控器 2 Pro 在 macOS 中被识别为蓝牙 HID 外设；键盘 `Fn` 按键也需要监听 `flagsChanged` 修饰键状态以区分“遥控器”和“键盘 `Fn`”。
+   - 在 [`Sources/Core/RemoteHIDMonitor.swift`](Sources/Core/RemoteHIDMonitor.swift) 与 [`Sources/Core/KeyboardFnMonitor.swift`](Sources/Core/KeyboardFnMonitor.swift) 中，只判断遥控器语音键与独立 `Fn` 键的按下/松开状态，不记录任何打字内容。
+2. **麦克风（Microphone，仅音频桥接模式需要）**：
+   - 仅在你**按住电脑键盘 `Fn` 说话时**短暂打开物理麦，通过底层 CoreAudio [`Sources/Core/AudioBridge.swift`](Sources/Core/AudioBridge.swift) 实时转发到本地虚拟麦 `MiRemoteV 2ch`，松手即立刻释放设备。待机和按遥控器时完全不开启麦克风。
+3. **100% 开源可审计**：纯原生 Swift 编写，零第三方依赖、不录音、不落盘、不联网、不收集任何数据。
 
 ### 2. 极客 CLI 模式
 

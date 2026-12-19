@@ -145,6 +145,7 @@ final class PermissionWindowController: NSWindowController {
     private let statusLabel = NSTextField(labelWithString: "")
 
     private var isGranted = false
+    private var isUpgradeMode = false
     private var isWhyExpanded = false
 
     private let collapsedHeight: CGFloat = 345
@@ -158,6 +159,8 @@ final class PermissionWindowController: NSWindowController {
             defer: false
         )
         window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         window.center()
         super.init(window: window)
         setupUI()
@@ -166,11 +169,13 @@ final class PermissionWindowController: NSWindowController {
 
     required init?(coder: NSCoder) { fatalError("init(coder:) not implemented") }
 
-    func show() {
+    func show(isUpgrade: Bool = false) {
+        self.isUpgradeMode = isUpgrade
         refreshTexts()
         window?.center()
-        window?.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
+        window?.makeKeyAndOrderFront(nil)
+        window?.orderFrontRegardless()
     }
 
     func markGrantedAndCloseSoon() {
@@ -187,8 +192,8 @@ final class PermissionWindowController: NSWindowController {
 
     func refreshTexts() {
         window?.title = L10n.t(.permWindowTitle)
-        headingLabel.stringValue = L10n.t(.permHeading)
-        subtitleLabel.stringValue = L10n.t(.permSubtitle)
+        headingLabel.stringValue = L10n.t(isUpgradeMode ? .permHeadingUpgrade : .permHeading)
+        subtitleLabel.stringValue = L10n.t(isUpgradeMode ? .permSubtitleUpgrade : .permSubtitle)
         dragIcon.badgeText = L10n.t(.permDragBadge)
 
         step1.titleLabel.stringValue = L10n.t(.permStep1Title)

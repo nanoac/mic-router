@@ -1,3 +1,4 @@
+import AVFoundation
 import CoreAudio
 import Foundation
 
@@ -121,6 +122,32 @@ public final class AudioDeviceManager {
             }
         }
         return nil
+    }
+
+    /// Returns the preferred physical microphone to bridge into the virtual mic:
+    /// uses the current system default input device as long as it isn't the target
+    /// virtual mic itself; otherwise picks the best available physical mic.
+    public static func resolvePhysicalSource(excludingUID: String) -> AudioInputDevice? {
+        if let current = defaultInputDevice(), current.uid != excludingUID, !current.isVirtual {
+            return current
+        }
+        return bestPhysicalFallback(excludingUID: excludingUID)
+    }
+
+    public static var microphoneAuthorizationStatus: AVAuthorizationStatus {
+        AVCaptureDevice.authorizationStatus(for: .audio)
+    }
+
+    public static var hasMicrophonePermission: Bool {
+        microphoneAuthorizationStatus == .authorized
+    }
+
+    public static func requestMicrophonePermission(completion: ((Bool) -> Void)? = nil) {
+        AVCaptureDevice.requestAccess(for: .audio) { granted in
+            DispatchQueue.main.async {
+                completion?(granted)
+            }
+        }
     }
 
     /// Picks the best available physical (non-virtual) microphone as a fallback.

@@ -6,12 +6,14 @@ enum StatusIconRenderer {
     enum Mode {
         case idle
         case voiceActive
+        case keyboardBridgeActive
         case paused
         case needsPermission
     }
 
     static func image(for mode: Mode) -> NSImage {
-        let baseConfig = NSImage.SymbolConfiguration(pointSize: 14.5, weight: mode == .voiceActive ? .bold : .medium)
+        let isActive = (mode == .voiceActive || mode == .keyboardBridgeActive)
+        let baseConfig = NSImage.SymbolConfiguration(pointSize: 14.5, weight: isActive ? .bold : .medium)
 
         switch mode {
         case .idle:
@@ -34,6 +36,15 @@ enum StatusIconRenderer {
         case .voiceActive:
             let cyan = NSColor(calibratedRed: 0.16, green: 0.88, blue: 0.84, alpha: 1.0)
             let palette = NSImage.SymbolConfiguration(hierarchicalColor: cyan)
+            if let sym = NSImage(systemSymbolName: "waveform", accessibilityDescription: "MicRouter")?
+                .withSymbolConfiguration(baseConfig.applying(palette)) {
+                sym.isTemplate = false
+                return sym
+            }
+
+        case .keyboardBridgeActive:
+            let signalOrange = NSColor(calibratedRed: 1.0, green: 0.35, blue: 0.15, alpha: 1.0)
+            let palette = NSImage.SymbolConfiguration(hierarchicalColor: signalOrange)
             if let sym = NSImage(systemSymbolName: "waveform", accessibilityDescription: "MicRouter")?
                 .withSymbolConfiguration(baseConfig.applying(palette)) {
                 sym.isTemplate = false
